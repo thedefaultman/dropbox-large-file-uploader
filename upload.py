@@ -198,6 +198,12 @@ def read_config(env):
             cfg.file_path, os.getcwd()))
     validate_dropbox_path(cfg.dropbox_path)
 
+    if "INPUT_NAMESPACE" in env and not _input(env, "namespace"):
+        # action.yml passes 'home' when the input is left out, so an empty
+        # value means it was set to something empty, such as an unset
+        # variable. Defaulting to home then would send team uploads to the
+        # account's own folder without any error.
+        raise Fatal("input 'namespace' is empty; set it to 'home' or 'team'")
     cfg.namespace = (_input(env, "namespace") or "home").lower()
     if cfg.namespace not in ("home", "team"):
         raise Fatal("input 'namespace' must be 'home' or 'team', got '{}'".format(cfg.namespace))
@@ -313,6 +319,23 @@ def _is_expired_token(summary, error):
     return isinstance(error, dict) and error.get(".tag") == "expired_access_token"
 
 
+def _is_too_many_write_operations(summary, error):
+    """HTTP 409 too_many_write_operations: other writes into the same namespace
+    are in progress and Dropbox asks for a retry. finish reports it either as
+    {".tag": "too_many_write_operations"} (UploadSessionFinishError) or as
+    {".tag": "path", "path": {".tag": "too_many_write_operations"}} (WriteError).
+    """
+    if summary.startswith(("too_many_write_operations", "path/too_many_write_operations")):
+        return True
+    if not isinstance(error, dict):
+        return False
+    if error.get(".tag") == "too_many_write_operations":
+        return True
+    inner = error.get("path")
+    return (error.get(".tag") == "path" and isinstance(inner, dict)
+            and inner.get(".tag") == "too_many_write_operations")
+
+
 def _retry_after_seconds(headers, error):
     seconds = None
     value = headers.get("Retry-After") if headers is not None else None
@@ -419,7 +442,11 @@ class Dropbox(object):
                 log("{}: the access token expired; getting a new one and retrying".format(label))
                 self.refresh()
                 continue
-            if status == 429 or status >= 500:
+            # A 409 too_many_write_operations is retried like a 429. If finish
+            # had already appended its data, the retry gets incorrect_offset
+            # and upload_file continues with an empty finish.
+            contention = status == 409 and _is_too_many_write_operations(summary, error)
+            if status == 429 or status >= 500 or contention:
                 if status >= 500:
                     ambiguous = True
                 failures += 1
@@ -513,10 +540,13 @@ def resolve_team_root(dbx):
         raise Fatal("users/get_current_account did not return root_info.root_namespace_id")
     root = str(root_info["root_namespace_id"])
     home = str(root_info.get("home_namespace_id") or "")
-    log("Team space root namespace: {} (the account's own folder is namespace {})".format(root, home or "unknown"))
+    log("Root namespace of this Dropbox account: {} (its own folder is namespace {})".format(
+        root, home or "unknown"))
     if home and home == root:
-        warn("This Dropbox account's root namespace is its own folder, so it is not using a team space."
-             " namespace: team will behave like namespace: home.")
+        raise Fatal("namespace: team, but this Dropbox account has no team space root: its root namespace"
+                    " ({}) is its own folder, so '/pipeline/...' would mean a folder inside the account's own"
+                    " folder. Use the refresh token of an account on the team space, or namespace: home if"
+                    " the account's own folder is really the destination.".format(root))
     return root
 
 
@@ -551,14 +581,21 @@ def preflight_team_folder(dbx, dropbox_path, root):
     if sharing.get("read_only"):
         raise Fatal("the team folder '{}' is read-only for this Dropbox account; ask a team admin"
                     " for edit access".format(display))
+    if not shared_folder_id:
+        # Team folders are shared folders. A plain folder here means the
+        # paths resolved somewhere else, for example in the account's own
+        # folder because root_namespace_id points at it.
+        raise Fatal("'{}' is not a shared team folder for this Dropbox account (Dropbox reports no"
+                    " shared_folder_id for it). namespace: team only uploads into team folders such as"
+                    " /pipeline. Check root_namespace_id, the refresh token and dropbox_path.".format(display))
     if sharing.get("traverse_only"):
         warn("this Dropbox account can only traverse '{}'; the upload works only if it can edit the"
              " subfolder it writes into".format(display))
-    log("Preflight OK: '{}' exists in the team space and is not read-only (shared_folder_id: {})".format(
-        display, shared_folder_id or "none, not a shared folder"))
+    log("Preflight OK: '{}' is a team folder (shared_folder_id {}) and is not read-only".format(
+        display, shared_folder_id))
 
 
-def _describe_finish_failure(exc, cfg):
+def _describe_finish_failure(exc, cfg, ambiguous):
     message = "files/upload_session/finish failed: {}".format(exc.summary)
     if "conflict" in exc.summary:
         message += (" (something already exists at '{}' and with mode '{}' and autorename '{}' Dropbox"
@@ -568,7 +605,7 @@ def _describe_finish_failure(exc, cfg):
         message += " (this Dropbox account cannot write to that folder)"
     elif "insufficient_space" in exc.summary:
         message += " (the Dropbox account or team is out of space)"
-    elif exc.ambiguous and _session_gone(exc.error):
+    elif ambiguous and _session_gone(exc.error):
         message += (" (an earlier attempt failed without an answer and may have saved the file under a"
                     " different name; check the destination folder)")
     return message
@@ -638,6 +675,11 @@ def upload_file(dbx, cfg, size, local_hash):
             progress(offset, size)
 
         corrections = 0
+        # True once any finish attempt failed without an answer. It must
+        # survive the offset correction below, which starts a new request:
+        # a finish that committed the file can be followed by incorrect_offset
+        # and then closed or not_found for the empty finish that comes next.
+        finish_ambiguous = False
         while True:
             if offset < last_start:
                 length = min(chunk, last_start - offset)
@@ -655,14 +697,15 @@ def upload_file(dbx, cfg, size, local_hash):
             try:
                 meta = dbx.content("files/upload_session/finish", arg, read(offset, size - offset))
             except ApiConflict as exc:
+                finish_ambiguous = finish_ambiguous or exc.ambiguous
                 if correct_offset(exc.error) is not None:
                     offset, corrections = _resume_offset(exc, offset, size, corrections)
                     continue
-                if exc.ambiguous and _session_gone(exc.error):
+                if finish_ambiguous and _session_gone(exc.error):
                     meta = recover_finished_upload(dbx, cfg, size, local_hash)
                     if meta is not None:
                         return meta
-                raise Fatal(_describe_finish_failure(exc, cfg))
+                raise Fatal(_describe_finish_failure(exc, cfg, finish_ambiguous))
             progress(size, size)
             return meta
 
@@ -713,7 +756,7 @@ def run(env):
     if cfg.namespace == "team":
         if cfg.root_namespace_id:
             root = cfg.root_namespace_id
-            log("Team space root namespace: {} (from the root_namespace_id input)".format(root))
+            log("Root namespace: {} (from the root_namespace_id input)".format(root))
         else:
             root = resolve_team_root(dbx)
         # Sent on every call from here on, content calls included, so paths

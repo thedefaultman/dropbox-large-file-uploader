@@ -19,11 +19,11 @@ inputs:
     description: "Destination file path in Dropbox. Must start with '/' and must not end with '/'."
     required: true
   namespace:
-    description: "'home' (default, same as v2): dropbox_path is relative to the linked account's own folder. 'team': dropbox_path is relative to the team space root, so '/pipeline/...' means the team folder named pipeline. The top-level folder must already exist."
+    description: "'home' (default, same as v2): dropbox_path is relative to the linked account's own folder. 'team': dropbox_path is relative to the team space root, so '/pipeline/...' means the team folder named pipeline. The top-level folder must be an existing team folder the account can edit, and the account must be on the team space; otherwise the step fails."
     required: false
     default: "home"
   root_namespace_id:
-    description: "Optional, team mode only. The team space root namespace id. When empty it is looked up with users/get_current_account."
+    description: "Optional, team mode only. The root namespace id of the Dropbox account behind refresh_token. On some teams every member has a different one, so a hardcoded value breaks if the secret moves to another account (HTTP 422). Leave empty (recommended) to look it up with users/get_current_account."
     required: false
     default: ""
   mode:
@@ -31,7 +31,7 @@ inputs:
     required: false
     default: "add"
   autorename:
-    description: "'true' (default): if a different file already exists at dropbox_path in add mode, Dropbox saves the new one as 'name (1).ext'. 'false': the upload fails instead."
+    description: "'true' (default): if a different file already exists at dropbox_path in add mode, Dropbox adds a number to the new file's name, for example 'name (1).ext'. The number is not fixed, so use the path_display output for the real name. 'false': the upload fails instead."
     required: false
     default: "true"
   mute:

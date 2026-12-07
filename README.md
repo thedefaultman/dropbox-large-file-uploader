@@ -7,9 +7,9 @@ Version 3 is a rewrite. It is a composite action that runs a small Python script
 ## What it does
 
 1. Exchanges the refresh token for a short-lived access token and masks the token in the log.
-2. In team mode, finds the team space root and checks that the top-level folder of `dropbox_path` already exists and is not read-only.
+2. In team mode, finds the account's root namespace and checks that the top-level folder of `dropbox_path` is an existing team folder that the account can edit.
 3. Uploads the file in chunks with a Dropbox upload session. This is used for every file size, including empty files, so one step covers small and large builds.
-4. Retries rate limits (HTTP 429, honoring `Retry-After`), server errors (5xx) and network errors or timeouts, up to 5 attempts per request with exponential backoff. If a chunk reached Dropbox but the answer was lost, it continues from the offset Dropbox reports instead of failing.
+4. Retries rate limits (HTTP 429, honoring `Retry-After`), Dropbox's "too many write operations" answers (HTTP 409), server errors (5xx) and network errors or timeouts, up to 5 attempts per request with exponential backoff. If a chunk reached Dropbox but the answer was lost, it continues from the offset Dropbox reports instead of failing.
 5. Gets a new access token and carries on if the token expires during a long upload.
 6. Checks the size and the Dropbox `content_hash` of the uploaded file against the local file. A mismatch fails the step.
 7. Writes the final path, file id, size and content hash as step outputs.
@@ -54,9 +54,9 @@ Version 3 is a rewrite. It is a composite action that runs a small Python script
 | `file_path` | yes | | File to upload, relative to the workspace or absolute. |
 | `dropbox_path` | yes | | Destination file path. Must start with `/` and must not end with `/`. |
 | `namespace` | no | `home` | `home`: `dropbox_path` is inside the account's own folder (the v2 behaviour). `team`: `dropbox_path` is inside the team space root, where team folders live. |
-| `root_namespace_id` | no | | Team mode only. The team space root namespace id. When empty, it is looked up with `users/get_current_account`. |
+| `root_namespace_id` | no | | Team mode only. The root namespace id of the Dropbox account behind `refresh_token`. On some teams every member has a different one, so do not hardcode it across repos: if the secret later moves to another account, every upload fails with HTTP 422. Leave it empty (recommended) to look it up with `users/get_current_account`. |
 | `mode` | no | `add` | `add` never replaces an existing file. `overwrite` replaces it. |
-| `autorename` | no | `true` | In `add` mode, if a different file already exists at `dropbox_path`, Dropbox saves the new one as `name (1).ext`. With `false` the step fails instead. |
+| `autorename` | no | `true` | In `add` mode, if a different file already exists at `dropbox_path`, Dropbox adds a number to the new file's name, for example `name (1).ext`. The number is not fixed, so use the `path_display` output for the real name. If the existing file has the same contents, nothing new is written. With `false` the step fails instead. |
 | `mute` | no | `false` | `true` stops Dropbox from notifying desktop clients about the new file. |
 | `chunk_size_mb` | no | `64` | Chunk size in MiB. A multiple of 4 between 4 and 148. |
 
@@ -76,15 +76,15 @@ Booleans must be `true` or `false`.
 Dropbox teams that use team space have two different places that a path like `/pipeline` can point to:
 
 * The account's own folder (its home namespace). This is where every API call goes by default. For a team member, this is the folder shown as `/Your Name` in the web app.
-* The team space root. This is where team folders such as `/pipeline` live, next to each member's folder.
+* The account's root namespace. On a team space this is where team folders such as `/pipeline` live, next to the account's own folder. On some teams every member has a different root namespace id, so the id belongs to the account behind the refresh token, not to the whole team.
 
-An API call only sees the team space root when it sends the header `Dropbox-API-Path-Root: {".tag": "root", "root": "<root_namespace_id>"}`. With `namespace: team`, this action reads the root namespace id from `users/get_current_account` (or from the `root_namespace_id` input) and sends that header on every call, the upload calls included. Paths are then relative to the team space root, so `/pipeline/...` is the team folder.
+An API call only sees the team folders at that root when it sends the header `Dropbox-API-Path-Root: {".tag": "root", "root": "<root_namespace_id>"}`. With `namespace: team`, this action reads the root namespace id from `users/get_current_account` (or from the `root_namespace_id` input) and sends that header on every call, the upload calls included. Paths are then relative to the team space root, so `/pipeline/...` is the team folder.
 
 Changing only the path is not enough, and can be harmful. Without the header, `/pipeline/...` means `/Your Name/pipeline/...`. If that folder exists, the upload succeeds and lands in a private folder that the team never sees. If it does not exist, Dropbox creates it. Either way nothing fails, which is why the header is required.
 
-Before uploading in team mode, the action also checks the top-level folder of `dropbox_path` (for example `/pipeline`) with `files/get_metadata`. The step stops with a clear message if the folder does not exist, is not a folder, or is read-only for the account. Without this check a typo such as `/pipline/...` would create a new top-level folder in the team space. For the same reason, team mode does not accept a file directly at the team space root (`/build.zip`).
+Before uploading in team mode, the action also checks the top-level folder of `dropbox_path` (for example `/pipeline`) with `files/get_metadata`. The step stops with a clear message if the folder does not exist, is not a folder, is not a shared team folder, or is read-only for the account. Without this check a typo such as `/pipline/...` would create a new top-level folder in the team space. For the same reason, team mode does not accept a file directly at the team space root (`/build.zip`).
 
-If the account is not on team space, its root and home namespaces are the same. Team mode then behaves like home mode and prints a warning.
+If the account is not on a team space, its root and home namespaces are the same, and `/pipeline/...` would mean a folder inside the account's own folder. Team mode then stops with an error instead of uploading there. An empty `namespace` value (for example from an unset variable) is also an error rather than a silent `home`.
 
 ### Dropbox app requirements
 

@@ -653,6 +653,47 @@ class TeamModeTests(UploadTestCase):
         self.assert_failed(result, "existing top-level team folder")
         self.assertEqual(self.mock.calls(START), [])
 
+    def set_root_info(self, root_info):
+        original = self.mock.h_account
+
+        def h_account(ns, headers, body):
+            status, payload, extra = original(ns, headers, body)
+            account = json.loads(payload)
+            account["root_info"] = root_info
+            return status, json.dumps(account).encode("utf-8"), extra
+
+        self.mock.h_account = h_account
+
+    def test_team_mode_fails_when_root_equals_home(self):
+        # An account that is not on the team space: the header would change
+        # nothing and /pipeline would be the private folder in its own folder.
+        self.set_root_info({".tag": "user", "root_namespace_id": HOME_NS, "home_namespace_id": HOME_NS})
+        path, _ = self.make_file(100)
+        result = self.run_upload(path, "/pipeline/P/y.zip", inputs={"namespace": "team"})
+        self.assert_failed(result, "no team space root", "namespace: home")
+        self.assertEqual(self.mock.calls(GET_METADATA), [])
+        self.assertEqual(self.mock.calls(START), [])
+        self.assertIsNone(self.stored(HOME_NS, "/pipeline/P/y.zip"))
+
+    def test_team_mode_accepts_distinct_user_root(self):
+        # The real account's shape: .tag user, a root different from home, and a home_path.
+        self.set_root_info({".tag": "user", "root_namespace_id": ROOT_NS, "home_namespace_id": HOME_NS,
+                            "home_path": "/Test User"})
+        path, data = self.make_file(100)
+        result = self.run_upload(path, "/pipeline/P/u.zip", inputs={"namespace": "team"})
+        self.assert_ok(result)
+        self.assertEqual(self.stored(ROOT_NS, "/pipeline/P/u.zip"), data)
+
+    def test_preflight_fails_when_top_folder_is_not_shared(self):
+        # root_namespace_id pointing at the account's own folder: /pipeline is
+        # then the private folder there, which is not a shared team folder.
+        path, _ = self.make_file(100)
+        result = self.run_upload(path, "/pipeline/P/z.zip",
+                                 inputs={"namespace": "team", "root_namespace_id": HOME_NS})
+        self.assert_failed(result, "'/pipeline' is not a shared team folder")
+        self.assertEqual(self.mock.calls(START), [])
+        self.assertIsNone(self.stored(HOME_NS, "/pipeline/P/z.zip"))
+
     def test_non_ascii_path_round_trips(self):
         path, data = self.make_file(3 * MIB, name="büild.zip")
         target = "/pipeline/Prøject/ビルド ✓ é\u007f.zip"
@@ -761,6 +802,93 @@ class RetryTests(UploadTestCase):
         self.assertEqual(result.outputs["path_display"], "/zogate_pipeline/f.zip")
         self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/f.zip"), data)
 
+    def test_finish_409_too_many_write_operations_is_retried(self):
+        # Write contention in the shared team folder. Dropbox says to retry.
+        self.mock.fault(FINISH, 1, "status", status=409, headers={"Retry-After": "1"},
+                        body={"error_summary": "too_many_write_operations/..",
+                              "error": {".tag": "too_many_write_operations"}})
+        path, data = self.make_file(3 * MIB + 5)
+        target = "/pipeline/P/R/prod/w.zip"
+        result = self.run_upload(path, target, chunk_bytes=MIB, inputs={"namespace": "team"})
+        self.assert_ok(result)
+        finishes = self.mock.calls(FINISH)
+        self.assertEqual([(c["arg"]["cursor"]["offset"], c["body_len"]) for c in finishes],
+                         [(3 * MIB, 5), (3 * MIB, 5)])
+        self.assertGreaterEqual(finishes[1]["time"] - finishes[0]["time"], 0.9)
+        self.assertIn("HTTP 409 too_many_write_operations", result.output)
+        self.assertEqual(self.stored(ROOT_NS, target), data)
+
+    def test_finish_409_path_too_many_write_operations_after_append_ends_with_empty_finish(self):
+        # WriteError form: the finish data was already appended to the session,
+        # so the retry gets incorrect_offset and an empty finish completes it.
+        original = self.mock.h_finish
+        state = {"calls": 0}
+
+        def h_finish(ns, headers, body):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                arg = json.loads(headers["dropbox-api-arg"])
+                with self.mock.lock:
+                    self.mock.sessions[arg["cursor"]["session_id"]].extend(body)
+                return self.mock._error(409, "path/too_many_write_operations/..",
+                                        {".tag": "path", "path": {".tag": "too_many_write_operations"}})
+            return original(ns, headers, body)
+
+        self.mock.h_finish = h_finish
+        path, data = self.make_file(2 * MIB + 9)
+        target = "/pipeline/P/R/prod/c.zip"
+        result = self.run_upload(path, target, chunk_bytes=MIB, inputs={"namespace": "team"})
+        self.assert_ok(result)
+        self.assertEqual([(c["arg"]["cursor"]["offset"], c["body_len"]) for c in self.mock.calls(FINISH)],
+                         [(2 * MIB, 9), (2 * MIB, 9), (2 * MIB + 9, 0)])
+        self.assertEqual(self.stored(ROOT_NS, target), data)
+
+    def test_finish_409_too_many_write_operations_gives_up_after_five_attempts(self):
+        for n in range(1, 7):
+            self.mock.fault(FINISH, n, "status", status=409,
+                            body={"error_summary": "too_many_write_operations/..",
+                                  "error": {".tag": "too_many_write_operations"}})
+        path, _ = self.make_file(10)
+        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        self.assert_failed(result, "failed after 5 attempts", "too_many_write_operations")
+        self.assertEqual(len(self.mock.calls(FINISH)), 5)
+
+    def test_committed_finish_then_incorrect_offset_then_closed_is_recovered(self):
+        # finish commits the file but the answer is lost. Its retry gets
+        # incorrect_offset, and the empty finish after that gets closed. The
+        # file is in Dropbox, so the step must find it and succeed.
+        original = self.mock.h_finish
+        committed = {}
+
+        def h_finish(ns, headers, body):
+            arg = json.loads(headers["dropbox-api-arg"])
+            session_id = arg["cursor"]["session_id"]
+            if session_id in committed:
+                if arg["cursor"]["offset"] != committed[session_id]:
+                    return self.mock._error(409, "lookup_failed/incorrect_offset/..",
+                                            {".tag": "lookup_failed",
+                                             "lookup_failed": {".tag": "incorrect_offset",
+                                                               "correct_offset": committed[session_id]}})
+                return self.mock._error(409, "lookup_failed/closed/..",
+                                        {".tag": "lookup_failed", "lookup_failed": {".tag": "closed"}})
+            with self.mock.lock:
+                length = len(self.mock.sessions[session_id]) + len(body)
+            status, payload, extra = original(ns, headers, body)
+            if status == 200:
+                committed[session_id] = length
+            return status, payload, extra
+
+        self.mock.h_finish = h_finish
+        self.mock.fault(FINISH, 1, "drop_after_apply")
+        path, data = self.make_file(2 * MIB + 3)
+        result = self.run_upload(path, "/zogate_pipeline/f.zip", chunk_bytes=MIB)
+        self.assert_ok(result)
+        self.assertEqual([(c["arg"]["cursor"]["offset"], c["body_len"]) for c in self.mock.calls(FINISH)],
+                         [(2 * MIB, 3), (2 * MIB, 3), (2 * MIB + 3, 0)])
+        self.assertEqual(json.loads(self.mock.calls(GET_METADATA)[0]["body"]), {"path": "/zogate_pipeline/f.zip"})
+        self.assertEqual(result.outputs["path_display"], "/zogate_pipeline/f.zip")
+        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/f.zip"), data)
+
     def test_expired_token_mid_upload_refreshes_and_continues(self):
         self.mock.fault(APPEND, 2, "expire_tokens")
         path, data = self.make_file(4 * MIB)
@@ -781,6 +909,7 @@ class FailureTests(UploadTestCase):
         path, _ = self.make_file(100)
         result = self.run_upload(path, "/zogate_pipeline/c.zip", inputs={"autorename": "false"})
         self.assert_failed(result, "path/conflict/file", "will not replace or rename")
+        self.assertEqual(len(self.mock.calls(FINISH)), 1)  # a conflict is not retried
         self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/c.zip"), b"other content")
 
     def test_autorename_warns_and_reports_final_path(self):
@@ -842,6 +971,8 @@ class FailureTests(UploadTestCase):
             ({"chunk_size_mb": "152"}, "multiple of 4"),
             ({"chunk_size_mb": "64MB"}, "whole number"),
             ({"namespace": "teams"}, "'home' or 'team'"),
+            ({"namespace": ""}, "input 'namespace' is empty"),
+            ({"namespace": "  "}, "input 'namespace' is empty"),
             ({"mode": "update"}, "'add' or 'overwrite'"),
             ({"autorename": "yes"}, "'true' or 'false'"),
             ({"mute": "1"}, "'true' or 'false'"),
@@ -915,6 +1046,29 @@ class UnitTests(unittest.TestCase):
         self.assertIsNone(co({".tag": "lookup_failed", "lookup_failed": {".tag": "not_found"}}))
         self.assertIsNone(co({".tag": "path", "path": {".tag": "conflict"}}))
         self.assertIsNone(co("incorrect_offset"))
+
+    def test_too_many_write_operations_shapes(self):
+        tm = self.up._is_too_many_write_operations
+        self.assertTrue(tm("too_many_write_operations/..", {".tag": "too_many_write_operations"}))
+        self.assertTrue(tm("", {".tag": "path", "path": {".tag": "too_many_write_operations"}}))
+        self.assertTrue(tm("path/too_many_write_operations/...", None))
+        self.assertFalse(tm("path/conflict/file/..", {".tag": "path", "path": {".tag": "conflict"}}))
+        self.assertFalse(tm("lookup_failed/closed/..", {".tag": "lookup_failed",
+                                                        "lookup_failed": {".tag": "closed"}}))
+        self.assertFalse(tm("", "too_many_write_operations"))
+
+    def test_docs_match_verified_dropbox_behaviour(self):
+        # The autorename number is not fixed ("document (2).txt" in the spec), and
+        # root_namespace_id belongs to the account, not to the whole team.
+        root = os.path.dirname(HERE)
+        for name in ("README.md", "action.yml"):
+            with open(os.path.join(root, name), encoding="utf-8") as handle:
+                text = handle.read()
+            with self.subTest(file=name):
+                self.assertNotIn("saves the new one as", text)
+                self.assertNotIn("The team space root namespace id", text)
+                self.assertIn("path_display", text)
+                self.assertNotIn("—", text)  # no em-dashes
 
     def test_parse_bool_is_strict(self):
         self.assertIs(self.up.parse_bool("x", "true", False), True)
