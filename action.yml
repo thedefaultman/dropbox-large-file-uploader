@@ -1,9 +1,6 @@
 name: "Dropbox Large File Uploader"
-description: "A GitHub Action to upload large files to Dropbox using a refresh token."
+description: "Upload a file of any size to Dropbox, into your own folder or straight into a team folder, using a refresh token."
 author: "Defaultman"
-runs:
-  using: "docker"
-  image: "Dockerfile"
 
 inputs:
   app_key:
@@ -16,11 +13,88 @@ inputs:
     description: "Dropbox API refresh token."
     required: true
   file_path:
-    description: "Path to the file to upload."
+    description: "Path to the file to upload, relative to the workspace or absolute."
     required: true
   dropbox_path:
-    description: "Destination path in Dropbox."
+    description: "Destination file path in Dropbox. Must start with '/' and must not end with '/'."
     required: true
+  namespace:
+    description: "'home' (default, same as v2): dropbox_path is relative to the linked account's own folder. 'team': dropbox_path is relative to the team space root, so '/pipeline/...' means the team folder named pipeline. The top-level folder must already exist."
+    required: false
+    default: "home"
+  root_namespace_id:
+    description: "Optional, team mode only. The team space root namespace id. When empty it is looked up with users/get_current_account."
+    required: false
+    default: ""
+  mode:
+    description: "'add' (default) keeps an existing file at dropbox_path; 'overwrite' replaces it."
+    required: false
+    default: "add"
+  autorename:
+    description: "'true' (default): if a different file already exists at dropbox_path in add mode, Dropbox saves the new one as 'name (1).ext'. 'false': the upload fails instead."
+    required: false
+    default: "true"
+  mute:
+    description: "'true' stops Dropbox from notifying desktop clients about the new file. Default 'false'."
+    required: false
+    default: "false"
+  chunk_size_mb:
+    description: "Upload chunk size in MiB: a multiple of 4 between 4 and 148. Default 64."
+    required: false
+    default: "64"
+
+outputs:
+  path_display:
+    description: "Final Dropbox path of the uploaded file. Differs from dropbox_path if Dropbox renamed it."
+    value: ${{ steps.upload.outputs.path_display }}
+  id:
+    description: "Dropbox file id (id:...)."
+    value: ${{ steps.upload.outputs.id }}
+  size:
+    description: "Size of the uploaded file in bytes, as reported by Dropbox."
+    value: ${{ steps.upload.outputs.size }}
+  content_hash:
+    description: "Dropbox content_hash of the uploaded file, already checked against the local file."
+    value: ${{ steps.upload.outputs.content_hash }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: upload
+      shell: bash
+      env:
+        INPUT_APP_KEY: ${{ inputs.app_key }}
+        INPUT_APP_SECRET: ${{ inputs.app_secret }}
+        INPUT_REFRESH_TOKEN: ${{ inputs.refresh_token }}
+        INPUT_FILE_PATH: ${{ inputs.file_path }}
+        INPUT_DROPBOX_PATH: ${{ inputs.dropbox_path }}
+        INPUT_NAMESPACE: ${{ inputs.namespace }}
+        INPUT_ROOT_NAMESPACE_ID: ${{ inputs.root_namespace_id }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_AUTORENAME: ${{ inputs.autorename }}
+        INPUT_MUTE: ${{ inputs.mute }}
+        INPUT_CHUNK_SIZE_MB: ${{ inputs.chunk_size_mb }}
+        # Windows runners run 'shell: bash' with Git Bash, which rewrites
+        # environment values that look like POSIX paths when it starts a
+        # Windows program: /pipeline/x.zip would reach Python as
+        # C:/Program Files/Git/pipeline/x.zip. Exclude the Dropbox path and the
+        # secrets from that rewrite. file_path keeps it, so /d/a/... still works.
+        # No effect on Linux or macOS.
+        MSYS2_ENV_CONV_EXCL: "INPUT_DROPBOX_PATH=;INPUT_APP_KEY=;INPUT_APP_SECRET=;INPUT_REFRESH_TOKEN="
+      run: |
+        PY=""
+        for candidate in python3 python; do
+          if command -v "$candidate" >/dev/null 2>&1 &&
+             "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+            PY="$(command -v "$candidate")"
+            break
+          fi
+        done
+        if [ -z "$PY" ]; then
+          echo "::error::dropbox-large-file-uploader needs Python 3.8 or newer on the runner (python3 or python on PATH)."
+          exit 1
+        fi
+        "$PY" "$GITHUB_ACTION_PATH/upload.py"
 
 branding:
   icon: "package"
