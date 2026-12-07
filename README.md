@@ -112,7 +112,7 @@ Before:
     app_secret: ${{ secrets.DROPBOX_APP_SECRET }}
     refresh_token: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
     file_path: build.zip
-    dropbox_path: /zogate_pipeline/${{ steps.set-dropbox-path.outputs.target_path }}
+    dropbox_path: /my_uploads/${{ steps.set-dropbox-path.outputs.target_path }}
 
 - name: Upload to Dropbox
   if: env.FILE_SIZE <= 150000000
@@ -122,7 +122,7 @@ Before:
     dropbox-app-secret: ${{ secrets.DROPBOX_APP_SECRET }}
     dropbox-refresh-token: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
     source-path: build.zip
-    target-path: /zogate_pipeline/${{ steps.set-dropbox-path.outputs.target_path }}
+    target-path: /my_uploads/${{ steps.set-dropbox-path.outputs.target_path }}
 ```
 
 After, writing straight into the team folder:

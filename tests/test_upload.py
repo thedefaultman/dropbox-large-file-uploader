@@ -30,8 +30,8 @@ APP_KEY = "testappkey123"
 APP_SECRET = "SECRET-app-secret-6f1c2b"
 REFRESH_TOKEN = "REFRESH-token-9a8b7c6d5e"
 BASIC_AUTH = base64.b64encode("{}:{}".format(APP_KEY, APP_SECRET).encode()).decode()
-ROOT_NS = "3054040771"
-HOME_NS = "10340040224"
+ROOT_NS = "1000000001"
+HOME_NS = "2000000002"
 MIB = 1024 * 1024
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
@@ -79,9 +79,9 @@ class MockDropbox(object):
         self.sessions = {}
         self.entries = {HOME_NS: {}, ROOT_NS: {}}
         self.blobs = {}
-        self.add_folder(ROOT_NS, "/pipeline", shared_folder_id="11587899011")
+        self.add_folder(ROOT_NS, "/pipeline", shared_folder_id="3000000003")
         self.add_folder(HOME_NS, "/pipeline")
-        self.add_folder(HOME_NS, "/zogate_pipeline", shared_folder_id="22222")
+        self.add_folder(HOME_NS, "/my_uploads", shared_folder_id="22222")
 
     # ---- setup helpers ---------------------------------------------------
     def add_folder(self, ns, path, shared_folder_id=None, read_only=False, no_access=False):
@@ -503,7 +503,7 @@ class UploadTestCase(unittest.TestCase):
 class HomeModeTests(UploadTestCase):
     def test_small_file(self):
         path, data = self.make_file(1000)
-        result = self.run_upload(path, "/zogate_pipeline/Proj/Repo/prod/build.zip")
+        result = self.run_upload(path, "/my_uploads/Proj/Repo/prod/build.zip")
         self.assert_ok(result)
         self.assertEqual(self.mock.endpoints(), [TOKEN, START, FINISH])
         start, finish = self.mock.calls(START)[0], self.mock.calls(FINISH)[0]
@@ -512,14 +512,14 @@ class HomeModeTests(UploadTestCase):
         self.assertEqual(finish["body_len"], 1000)
         self.assertEqual(finish["arg"]["cursor"]["offset"], 0)
         self.assertEqual(finish["arg"]["commit"], {
-            "path": "/zogate_pipeline/Proj/Repo/prod/build.zip", "mode": "add",
+            "path": "/my_uploads/Proj/Repo/prod/build.zip", "mode": "add",
             "autorename": True, "mute": False, "strict_conflict": False})
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/Proj/Repo/prod/build.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/Proj/Repo/prod/build.zip"), data)
         self.assertIn("uploaded 0.0 / 0.0 MiB", result.output)
 
     def test_home_mode_sends_no_path_root_and_no_preflight(self):
         path, data = self.make_file(3 * MIB + 5)
-        result = self.run_upload(path, "/zogate_pipeline/a/b.zip", chunk_bytes=MIB)
+        result = self.run_upload(path, "/my_uploads/a/b.zip", chunk_bytes=MIB)
         self.assert_ok(result)
         for request in self.mock.calls():
             self.assertNotIn("dropbox-api-path-root", request["headers"])
@@ -539,7 +539,7 @@ class HomeModeTests(UploadTestCase):
         chunk = 2 * MIB
         size = 9 * MIB + 123  # three 4 MiB hash blocks
         path, data = self.make_file(size)
-        result = self.run_upload(path, "/zogate_pipeline/big.zip", chunk_bytes=chunk)
+        result = self.run_upload(path, "/my_uploads/big.zip", chunk_bytes=chunk)
         self.assert_ok(result)
         self.assertEqual(self.mock.endpoints(), [TOKEN, START, APPEND, APPEND, APPEND, FINISH])
         self.assertEqual(self.mock.calls(START)[0]["body_len"], chunk)
@@ -548,7 +548,7 @@ class HomeModeTests(UploadTestCase):
         self.assertEqual([c["body_len"] for c in self.mock.calls(APPEND)], [chunk] * 3)
         self.assertEqual(self.mock.calls(FINISH)[0]["arg"]["cursor"]["offset"], 8 * MIB)
         self.assertEqual(self.mock.calls(FINISH)[0]["body_len"], MIB + 123)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/big.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/big.zip"), data)
         self.assertEqual(result.outputs["content_hash"], dropbox_hash(data))
         self.assertEqual(result.outputs["size"], str(size))
         for line in ("uploaded 2.0 / 9.0 MiB", "uploaded 8.0 / 9.0 MiB", "uploaded 9.0 / 9.0 MiB"):
@@ -557,28 +557,28 @@ class HomeModeTests(UploadTestCase):
     def test_size_exact_multiple_of_chunk(self):
         chunk = MIB
         path, data = self.make_file(3 * chunk)
-        result = self.run_upload(path, "/zogate_pipeline/exact.zip", chunk_bytes=chunk)
+        result = self.run_upload(path, "/my_uploads/exact.zip", chunk_bytes=chunk)
         self.assert_ok(result)
         self.assertEqual(self.mock.endpoints(), [TOKEN, START, APPEND, FINISH])
         self.assertEqual([c["body_len"] for c in self.mock.calls()[1:]], [chunk, chunk, chunk])
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/exact.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/exact.zip"), data)
 
     def test_size_equal_to_one_chunk(self):
         chunk = MIB
         path, data = self.make_file(chunk)
-        result = self.run_upload(path, "/zogate_pipeline/one.zip", chunk_bytes=chunk)
+        result = self.run_upload(path, "/my_uploads/one.zip", chunk_bytes=chunk)
         self.assert_ok(result)
         self.assertEqual(self.mock.endpoints(), [TOKEN, START, FINISH])
         self.assertEqual([c["body_len"] for c in self.mock.calls()[1:]], [0, chunk])
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/one.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/one.zip"), data)
 
     def test_empty_file(self):
         path, data = self.make_file(0)
-        result = self.run_upload(path, "/zogate_pipeline/empty.zip")
+        result = self.run_upload(path, "/my_uploads/empty.zip")
         self.assert_ok(result)
         self.assertEqual(self.mock.endpoints(), [TOKEN, START, FINISH])
         self.assertEqual([c["body_len"] for c in self.mock.calls()[1:]], [0, 0])
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/empty.zip"), b"")
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/empty.zip"), b"")
         self.assertEqual(result.outputs["size"], "0")
         self.assertEqual(result.outputs["content_hash"], EMPTY_SHA256)
 
@@ -605,7 +605,7 @@ class TeamModeTests(UploadTestCase):
         self.assertIsNone(self.stored(HOME_NS, target))
         self.assertEqual(result.outputs["path_display"], target)
         self.assertIn(ROOT_NS, result.output)
-        self.assertIn("11587899011", result.output)
+        self.assertIn("3000000003", result.output)
         self.assertNotIn("someone@example.com", result.output)
 
     def test_root_namespace_override_skips_account_lookup(self):
@@ -634,7 +634,7 @@ class TeamModeTests(UploadTestCase):
         self.assertNotIn("/pipline", self.mock.entries[ROOT_NS])
 
     def test_preflight_fails_when_read_only(self):
-        self.mock.add_folder(ROOT_NS, "/pipeline", shared_folder_id="11587899011", read_only=True)
+        self.mock.add_folder(ROOT_NS, "/pipeline", shared_folder_id="3000000003", read_only=True)
         path, _ = self.make_file(10)
         result = self.run_upload(path, "/pipeline/Proj/x.zip", inputs={"namespace": "team"})
         self.assert_failed(result, "read-only")
@@ -716,20 +716,20 @@ class RetryTests(UploadTestCase):
                         body={"error_summary": "too_many_requests/..",
                               "error": {"reason": {".tag": "too_many_requests"}, "retry_after": 1}})
         path, data = self.make_file(1000)
-        result = self.run_upload(path, "/zogate_pipeline/r.zip")
+        result = self.run_upload(path, "/my_uploads/r.zip")
         self.assert_ok(result)
         starts = self.mock.calls(START)
         self.assertEqual(len(starts), 2)
         self.assertGreaterEqual(starts[1]["time"] - starts[0]["time"], 0.9)
         self.assertIn("Retry-After", result.output)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/r.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/r.zip"), data)
 
     def test_429_honors_retry_after_in_body(self):
         self.mock.fault(FINISH, 1, "status", status=429,
                         body={"error_summary": "too_many_write_operations/..",
                               "error": {"reason": {".tag": "too_many_write_operations"}, "retry_after": 1}})
         path, data = self.make_file(1000)
-        result = self.run_upload(path, "/zogate_pipeline/r.zip")
+        result = self.run_upload(path, "/my_uploads/r.zip")
         self.assert_ok(result)
         finishes = self.mock.calls(FINISH)
         self.assertEqual(len(finishes), 2)
@@ -739,68 +739,68 @@ class RetryTests(UploadTestCase):
         self.mock.fault(APPEND, 1, "status", status=500, body=b"Internal Server Error")
         self.mock.fault(FINISH, 1, "status", status=503, body=b"Service Unavailable")
         path, data = self.make_file(3 * MIB + 1)
-        result = self.run_upload(path, "/zogate_pipeline/t.zip", chunk_bytes=MIB)
+        result = self.run_upload(path, "/my_uploads/t.zip", chunk_bytes=MIB)
         self.assert_ok(result)
         appends = self.mock.calls(APPEND)
         self.assertEqual([c["arg"]["cursor"]["offset"] for c in appends], [MIB, MIB, 2 * MIB])
         self.assertEqual(len(self.mock.calls(FINISH)), 2)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/t.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/t.zip"), data)
 
     def test_network_error_before_apply_then_success(self):
         self.mock.fault(START, 1, "drop")
         self.mock.fault(TOKEN, 1, "drop")
         path, data = self.make_file(5000)
-        result = self.run_upload(path, "/zogate_pipeline/n.zip")
+        result = self.run_upload(path, "/my_uploads/n.zip")
         self.assert_ok(result)
         self.assertIn("network error", result.output)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/n.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/n.zip"), data)
 
     def test_gives_up_after_five_attempts(self):
         for n in range(1, 7):
             self.mock.fault(START, n, "status", status=500, body=b"down")
         path, _ = self.make_file(10)
-        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        result = self.run_upload(path, "/my_uploads/x.zip")
         self.assert_failed(result, "failed after 5 attempts")
         self.assertEqual(len(self.mock.calls(START)), 5)
 
     def test_non_retryable_400_fails_immediately(self):
         self.mock.fault(START, 1, "status", status=400, body=b"Error in call to API function: bad arg")
         path, _ = self.make_file(10)
-        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        result = self.run_upload(path, "/my_uploads/x.zip")
         self.assert_failed(result, "HTTP 400", "bad arg")
         self.assertEqual(len(self.mock.calls(START)), 1)
 
     def test_append_applied_but_connection_dropped_resumes_at_correct_offset(self):
         self.mock.fault(APPEND, 1, "drop_after_apply")
         path, data = self.make_file(4 * MIB + 10)
-        result = self.run_upload(path, "/zogate_pipeline/d.zip", chunk_bytes=MIB)
+        result = self.run_upload(path, "/my_uploads/d.zip", chunk_bytes=MIB)
         self.assert_ok(result)
         offsets = [c["arg"]["cursor"]["offset"] for c in self.mock.calls(APPEND)]
         # 1 MiB applied but unanswered, retry gets incorrect_offset(2 MiB), then 2 and 3 MiB
         self.assertEqual(offsets, [MIB, MIB, 2 * MIB, 3 * MIB])
         self.assertIn("Dropbox already has 2097152 bytes", result.output)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/d.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/d.zip"), data)
 
     def test_append_applied_but_timed_out_resumes_at_correct_offset(self):
         self.mock.fault(APPEND, 2, "sleep_after_apply", seconds=2.5)
         path, data = self.make_file(4 * MIB + 10)
-        result = self.run_upload(path, "/zogate_pipeline/to.zip", chunk_bytes=MIB,
+        result = self.run_upload(path, "/my_uploads/to.zip", chunk_bytes=MIB,
                                  env={"DROPBOX_HTTP_TIMEOUT_SECONDS": "1"})
         self.assert_ok(result)
         offsets = [c["arg"]["cursor"]["offset"] for c in self.mock.calls(APPEND)]
         self.assertEqual(offsets, [MIB, 2 * MIB, 2 * MIB, 3 * MIB])
         self.assertIn("network error", result.output)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/to.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/to.zip"), data)
 
     def test_finish_applied_but_dropped_is_recovered(self):
         self.mock.fault(FINISH, 1, "drop_after_apply")
         path, data = self.make_file(2 * MIB + 3)
-        result = self.run_upload(path, "/zogate_pipeline/f.zip", chunk_bytes=MIB)
+        result = self.run_upload(path, "/my_uploads/f.zip", chunk_bytes=MIB)
         self.assert_ok(result)
         self.assertEqual(len(self.mock.calls(FINISH)), 2)
-        self.assertEqual(json.loads(self.mock.calls(GET_METADATA)[0]["body"]), {"path": "/zogate_pipeline/f.zip"})
-        self.assertEqual(result.outputs["path_display"], "/zogate_pipeline/f.zip")
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/f.zip"), data)
+        self.assertEqual(json.loads(self.mock.calls(GET_METADATA)[0]["body"]), {"path": "/my_uploads/f.zip"})
+        self.assertEqual(result.outputs["path_display"], "/my_uploads/f.zip")
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/f.zip"), data)
 
     def test_finish_409_too_many_write_operations_is_retried(self):
         # Write contention in the shared team folder. Dropbox says to retry.
@@ -849,7 +849,7 @@ class RetryTests(UploadTestCase):
                             body={"error_summary": "too_many_write_operations/..",
                                   "error": {".tag": "too_many_write_operations"}})
         path, _ = self.make_file(10)
-        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        result = self.run_upload(path, "/my_uploads/x.zip")
         self.assert_failed(result, "failed after 5 attempts", "too_many_write_operations")
         self.assertEqual(len(self.mock.calls(FINISH)), 5)
 
@@ -881,18 +881,18 @@ class RetryTests(UploadTestCase):
         self.mock.h_finish = h_finish
         self.mock.fault(FINISH, 1, "drop_after_apply")
         path, data = self.make_file(2 * MIB + 3)
-        result = self.run_upload(path, "/zogate_pipeline/f.zip", chunk_bytes=MIB)
+        result = self.run_upload(path, "/my_uploads/f.zip", chunk_bytes=MIB)
         self.assert_ok(result)
         self.assertEqual([(c["arg"]["cursor"]["offset"], c["body_len"]) for c in self.mock.calls(FINISH)],
                          [(2 * MIB, 3), (2 * MIB, 3), (2 * MIB + 3, 0)])
-        self.assertEqual(json.loads(self.mock.calls(GET_METADATA)[0]["body"]), {"path": "/zogate_pipeline/f.zip"})
-        self.assertEqual(result.outputs["path_display"], "/zogate_pipeline/f.zip")
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/f.zip"), data)
+        self.assertEqual(json.loads(self.mock.calls(GET_METADATA)[0]["body"]), {"path": "/my_uploads/f.zip"})
+        self.assertEqual(result.outputs["path_display"], "/my_uploads/f.zip")
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/f.zip"), data)
 
     def test_expired_token_mid_upload_refreshes_and_continues(self):
         self.mock.fault(APPEND, 2, "expire_tokens")
         path, data = self.make_file(4 * MIB)
-        result = self.run_upload(path, "/zogate_pipeline/e.zip", chunk_bytes=MIB)
+        result = self.run_upload(path, "/my_uploads/e.zip", chunk_bytes=MIB)
         self.assert_ok(result)
         self.assertEqual(len(self.mock.calls(TOKEN)), 2)
         tokens = list(self.mock.tokens)
@@ -900,35 +900,35 @@ class RetryTests(UploadTestCase):
         self.assertEqual(appends[1]["headers"]["authorization"], "Bearer " + tokens[0])
         self.assertEqual(appends[2]["headers"]["authorization"], "Bearer " + tokens[1])
         self.assertEqual(self.mock.calls(FINISH)[0]["headers"]["authorization"], "Bearer " + tokens[1])
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/e.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/e.zip"), data)
 
 
 class FailureTests(UploadTestCase):
     def test_conflict_without_autorename_fails(self):
-        self.mock.add_file(HOME_NS, "/zogate_pipeline/c.zip", b"other content")
+        self.mock.add_file(HOME_NS, "/my_uploads/c.zip", b"other content")
         path, _ = self.make_file(100)
-        result = self.run_upload(path, "/zogate_pipeline/c.zip", inputs={"autorename": "false"})
+        result = self.run_upload(path, "/my_uploads/c.zip", inputs={"autorename": "false"})
         self.assert_failed(result, "path/conflict/file", "will not replace or rename")
         self.assertEqual(len(self.mock.calls(FINISH)), 1)  # a conflict is not retried
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/c.zip"), b"other content")
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/c.zip"), b"other content")
 
     def test_autorename_warns_and_reports_final_path(self):
-        self.mock.add_file(HOME_NS, "/zogate_pipeline/c.zip", b"other content")
+        self.mock.add_file(HOME_NS, "/my_uploads/c.zip", b"other content")
         path, data = self.make_file(100)
-        result = self.run_upload(path, "/zogate_pipeline/c.zip")
+        result = self.run_upload(path, "/my_uploads/c.zip")
         self.assert_ok(result)
-        self.assertEqual(result.outputs["path_display"], "/zogate_pipeline/c (1).zip")
-        self.assertIn("::warning::Dropbox saved the file as '/zogate_pipeline/c (1).zip'", result.output)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/c (1).zip"), data)
+        self.assertEqual(result.outputs["path_display"], "/my_uploads/c (1).zip")
+        self.assertIn("::warning::Dropbox saved the file as '/my_uploads/c (1).zip'", result.output)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/c (1).zip"), data)
 
     def test_overwrite_mode_replaces(self):
-        self.mock.add_file(HOME_NS, "/zogate_pipeline/c.zip", b"other content")
+        self.mock.add_file(HOME_NS, "/my_uploads/c.zip", b"other content")
         path, data = self.make_file(100)
-        result = self.run_upload(path, "/zogate_pipeline/c.zip", inputs={"mode": "overwrite", "mute": "true"})
+        result = self.run_upload(path, "/my_uploads/c.zip", inputs={"mode": "overwrite", "mute": "true"})
         self.assert_ok(result)
         self.assertEqual(self.mock.calls(FINISH)[0]["arg"]["commit"]["mode"], "overwrite")
         self.assertIs(self.mock.calls(FINISH)[0]["arg"]["commit"]["mute"], True)
-        self.assertEqual(self.stored(HOME_NS, "/zogate_pipeline/c.zip"), data)
+        self.assertEqual(self.stored(HOME_NS, "/my_uploads/c.zip"), data)
         self.assertNotIn("::warning::", result.output)
 
     def test_token_endpoint_invalid_grant(self):
@@ -936,7 +936,7 @@ class FailureTests(UploadTestCase):
                         body={"error": "invalid_grant",
                               "error_description": "refresh token {} is malformed".format(REFRESH_TOKEN)})
         path, _ = self.make_file(10)
-        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        result = self.run_upload(path, "/my_uploads/x.zip")
         self.assert_failed(result, "invalid_grant", "DROPBOX_REFRESH_TOKEN")
         self.assertIn("refresh token *** is malformed", result.output)
         self.assertEqual(self.mock.endpoints(), [TOKEN])
@@ -944,7 +944,7 @@ class FailureTests(UploadTestCase):
     def test_token_endpoint_without_access_token(self):
         self.mock.fault(TOKEN, 1, "status", status=200, body={"token_type": "bearer"})
         path, _ = self.make_file(10)
-        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        result = self.run_upload(path, "/my_uploads/x.zip")
         self.assert_failed(result, "without an access_token")
         self.assertEqual(self.mock.endpoints(), [TOKEN])
 
@@ -953,13 +953,13 @@ class FailureTests(UploadTestCase):
             return "rejected request with {}".format(headers["authorization"]).encode()
         self.mock.fault(START, 1, "status", status=403, body=echo)
         path, _ = self.make_file(10)
-        result = self.run_upload(path, "/zogate_pipeline/x.zip")
+        result = self.run_upload(path, "/my_uploads/x.zip")
         self.assert_failed(result, "HTTP 403", "Bearer ***")
 
     def test_content_hash_mismatch_fails(self):
         self.mock.fault(FINISH, 1, "bad_hash")
         path, _ = self.make_file(5000)
-        result = self.run_upload(path, "/zogate_pipeline/h.zip")
+        result = self.run_upload(path, "/my_uploads/h.zip")
         self.assert_failed(result, "content hash check failed")
         self.assertEqual(result.outputs, {})
 
@@ -986,17 +986,17 @@ class FailureTests(UploadTestCase):
         ]
         for inputs, message in cases:
             with self.subTest(inputs=inputs):
-                result = self.run_upload(path, "/zogate_pipeline/x.zip", inputs=inputs)
+                result = self.run_upload(path, "/my_uploads/x.zip", inputs=inputs)
                 self.assert_failed(result, message)
         self.assertEqual(self.mock.calls(), [])
 
     def test_github_output_written(self):
         path, data = self.make_file(1234)
-        result = self.run_upload(path, "/zogate_pipeline/o.zip")
+        result = self.run_upload(path, "/my_uploads/o.zip")
         self.assert_ok(result)
-        meta = self.mock.entries[HOME_NS]["/zogate_pipeline/o.zip"]
+        meta = self.mock.entries[HOME_NS]["/my_uploads/o.zip"]
         self.assertEqual(result.outputs, {
-            "path_display": "/zogate_pipeline/o.zip",
+            "path_display": "/my_uploads/o.zip",
             "id": meta["id"],
             "size": "1234",
             "content_hash": dropbox_hash(data),
